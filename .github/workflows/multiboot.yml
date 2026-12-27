@@ -361,26 +361,6 @@ jobs:
           print("Updated ESP unixnu.toml with HyperOS and Fastboot actions")
           PY
 
-      - name: build root storage
-        if: inputs.build_root_storage && inputs.os == 'macos'
-        working-directory: UniXNU
-        env:
-          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
-        run: |
-          python3 - <<'PY'
-          import subprocess, sys
-          sys.path.insert(0, 'scripts')
-          from unixnu.cli import parser
-          from unixnu.config import Context
-          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
-          objects = []
-          for window in ctx.board['userdata']['windows']:
-              name = window['name']
-              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
-          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
-          PY
-          zstd -T0 -3 --sparse "../$WORK_DIR/userdata/userdata-root.img" -o "../$WORK_DIR/userdata/userdata-root.img.zst"
-
       - uses: actions/cache/save@v4
         if: always() && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
         with:
@@ -404,6 +384,46 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           path: esp-bundle/
+
+      - name: build root storage
+        if: inputs.build_root_storage && inputs.os == 'macos'
+        working-directory: UniXNU
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.userdata import disk_blocks, image_size
+
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          source = Ipsw(ctx)
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              hashes_path = Path(ctx.tree) / f'build/verified-root-{name}/hashes.bin'
+              if not hashes_path.is_file():
+                  dmg = source.disk_image(window['component'])
+                  size = image_size(dmg)
+                  hashes_path.parent.mkdir(parents=True, exist_ok=True)
+                  table_hash = hashlib.sha256()
+                  with hashes_path.open('wb') as out:
+                      for chunk in disk_blocks(dmg, size):
+                          for off in range(0, len(chunk), 4096):
+                              d = hashlib.sha256(chunk[off:off + 4096]).digest()
+                              table_hash.update(d)
+                              out.write(d)
+                  hdr = (Path(ctx.device) / 'scripts/policies' / ctx.work.parent.name / name / 'manifest.header.bin').read_bytes()
+                  assert table_hash.digest() == hdr[88:120], f'{name}.vroot table_hash mismatch'
+                  print(f'Verified {name}.vroot ({hashes_path.stat().st_size} bytes)')
+              objects += ['--object', f'{name}.vroot={hashes_path}']
+          subprocess.run(['./unixnu', 'build', 'userdata', '-D', '../device', '--os', 'macos-27', *objects], check=True)
+          PY
+          zstd -T0 -3 --sparse "../$WORK_DIR/userdata/userdata-root.img" -o "../$WORK_DIR/userdata/userdata-root.img.zst"
 
       - name: root storage
         if: inputs.build_root_storage && inputs.os == 'macos'
